@@ -1,0 +1,34 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Databases (your reminders live here)
+*.db
+*.db-*
+*.sqlite*
+/data/
+
+# Logs and benchmark output
+*.log
+/logs/
+/results/
+
+# Rust build output
+/target/
+
+# Model files
+*.gguf
+*.safetensors
+/models/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+.claude/
+*.swp
+*~
+Thumbs.db

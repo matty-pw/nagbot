@@ -1,0 +1,22 @@
+[package]
+name = "nagbot"
+version = "0.1.0"
+edition = "2024"
+description = "A self-hosted Telegram reminder bot with a short temper"
+publish = false
+
+[dependencies]
+anyhow = "1"
+dotenvy = "0.15"
+jiff = { version = "1", features = ["serde", "tzdb-bundle-always"] }
+regex = "1"
+reqwest = { version = "0.13", features = ["json"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[lints.rust]
+unsafe_code = "forbid"
