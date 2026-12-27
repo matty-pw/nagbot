@@ -162,7 +162,11 @@ Results on an M4 Pro MacBook, on 79 made-up messages with thinking off:
 Treat small gaps as noise: this was one run each. The prompt and checks were also
 improved using most of these messages, first with Qwen, which may favour it. Speed
 and memory on the GTX 1660 Ti have not been measured: run the script to find out.
-Bonsai may not fit in 6GB. If it doesn't load, use Qwen.
+Bonsai may not fit in 6GB.
+
+**Qwen is the default here.** It was faster, at least as accurate, and its replies
+were preferred in a blind comparison. Bonsai is optional: skip its download and
+benchmark if you don't want to compare them yourself.
 
 ### 5. Install
 
