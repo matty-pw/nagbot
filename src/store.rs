@@ -89,9 +89,7 @@ impl Store {
     /// All reminders, soonest first; ones waiting for an answer come first.
     pub fn list(&self) -> Result<Vec<Reminder>> {
         let mut query = self.db.prepare("SELECT * FROM reminders ORDER BY id")?;
-        let mut all = query
-            .query_map([], from_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut all = query.query_map([], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         all.sort_by_key(|r| (!r.waiting, r.next_alert().is_none(), r.next_alert()));
         Ok(all)
     }
@@ -103,20 +101,13 @@ impl Store {
 
     /// Starts a new undo group. Call once per incoming message.
     pub fn new_group(&self) -> Result<i64> {
-        let last: i64 =
-            self.db
-                .query_row("SELECT COALESCE(MAX(grp), 0) FROM changes", [], |r| {
-                    r.get(0)
-                })?;
+        let last: i64 = self.db.query_row("SELECT COALESCE(MAX(grp), 0) FROM changes", [], |r| r.get(0))?;
         Ok(last + 1)
     }
 
     pub fn create(&self, group: i64, new: &Reminder) -> Result<Reminder> {
         let tx = self.db.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO reminders (text, waiting, nags_left) VALUES (?1, 0, 0)",
-            [&new.text],
-        )?;
+        tx.execute("INSERT INTO reminders (text, waiting, nags_left) VALUES (?1, 0, 0)", [&new.text])?;
         let id = tx.last_insert_rowid();
         write(&tx, &Reminder { id, ..new.clone() })?;
         log_change(&tx, group, id, None)?;
@@ -150,8 +141,7 @@ impl Store {
     }
 
     pub fn stop_all_nags(&self) -> Result<()> {
-        self.db
-            .execute("UPDATE reminders SET nag_at = NULL, nags_left = 0", [])?;
+        self.db.execute("UPDATE reminders SET nag_at = NULL, nags_left = 0", [])?;
         Ok(())
     }
 
@@ -186,16 +176,11 @@ impl Store {
             }
         }
         tx.commit()?;
-        touched
-            .into_iter()
-            .map(|id| Ok((id, self.get(id)?)))
-            .collect()
+        touched.into_iter().map(|id| Ok((id, self.get(id)?))).collect()
     }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
-        let mut query = self
-            .db
-            .prepare("SELECT value FROM settings WHERE key = ?1")?;
+        let mut query = self.db.prepare("SELECT value FROM settings WHERE key = ?1")?;
         Ok(query.query_row([key], |r| r.get(0)).optional()?)
     }
 
@@ -215,10 +200,7 @@ fn log_change(db: &Connection, group: i64, id: i64, before: Option<&Reminder>) -
         "INSERT INTO changes (grp, reminder_id, before) VALUES (?1, ?2, ?3)",
         params![group, id, before],
     )?;
-    db.execute(
-        "DELETE FROM changes WHERE grp <= ?1",
-        [group - KEEP_UNDO_GROUPS],
-    )?;
+    db.execute("DELETE FROM changes WHERE grp <= ?1", [group - KEEP_UNDO_GROUPS])?;
     Ok(())
 }
 
@@ -248,12 +230,9 @@ fn from_row(row: &Row) -> rusqlite::Result<Reminder> {
         Ok(seconds.and_then(|s| Timestamp::from_second(s).ok()))
     };
     let repeat: Option<String> = row.get("repeat")?;
-    let repeat = repeat
-        .map(|json| serde_json::from_str(&json))
-        .transpose()
-        .map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
-        })?;
+    let repeat = repeat.map(|json| serde_json::from_str(&json)).transpose().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(Reminder {
         id: row.get("id")?,
         text: row.get("text")?,

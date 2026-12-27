@@ -20,10 +20,7 @@ fn utc(s: &str) -> Timestamp {
 }
 
 fn repeat(rule: Rule, hour: i8, minute: i8) -> Repeat {
-    Repeat {
-        rule,
-        time: time(hour, minute, 0, 0),
-    }
+    Repeat { rule, time: time(hour, minute, 0, 0) }
 }
 
 fn recurring(r: Repeat, next: &str) -> Reminder {
@@ -37,26 +34,15 @@ fn recurring(r: Repeat, next: &str) -> Reminder {
 }
 
 fn one_off(next: &str) -> Reminder {
-    Reminder {
-        id: 1,
-        text: "post a letter".into(),
-        next_at: Some(at(next)),
-        ..Default::default()
-    }
+    Reminder { id: 1, text: "post a letter".into(), next_at: Some(at(next)), ..Default::default() }
 }
 
 #[test]
 fn daily_keeps_local_time_across_both_clock_changes() {
     let r = repeat(Rule::Daily, 19, 0);
     // Clocks go forward on 28 March 2027 and back on 31 October 2027.
-    assert_eq!(
-        r.next_after(at("2027-03-27T19:00"), &tz()),
-        Some(utc("2027-03-28T18:00:00Z"))
-    );
-    assert_eq!(
-        r.next_after(at("2027-10-30T19:00"), &tz()),
-        Some(utc("2027-10-31T19:00:00Z"))
-    );
+    assert_eq!(r.next_after(at("2027-03-27T19:00"), &tz()), Some(utc("2027-03-28T18:00:00Z")));
+    assert_eq!(r.next_after(at("2027-10-30T19:00"), &tz()), Some(utc("2027-10-31T19:00:00Z")));
 }
 
 #[test]
@@ -79,23 +65,11 @@ fn a_time_that_happens_twice_fires_once() {
 fn weekday_and_month_end_rules() {
     let weekdays = repeat(Rule::Weekly(vec![1, 2, 3, 4, 5]), 19, 0);
     // Friday evening rolls to Monday.
-    assert_eq!(
-        weekdays.next_after(at("2027-01-08T19:00"), &tz()),
-        Some(at("2027-01-11T19:00"))
-    );
+    assert_eq!(weekdays.next_after(at("2027-01-08T19:00"), &tz()), Some(at("2027-01-11T19:00")));
     let monthly = repeat(Rule::Monthly(31), 9, 0);
-    assert_eq!(
-        monthly.next_after(at("2027-01-31T09:00"), &tz()),
-        Some(at("2027-02-28T09:00"))
-    );
-    assert_eq!(
-        monthly.next_after(at("2027-02-28T09:00"), &tz()),
-        Some(at("2027-03-31T09:00"))
-    );
-    assert_eq!(
-        repeat(Rule::Weekly(vec![]), 9, 0).next_after(at("2027-01-01T00:00"), &tz()),
-        None
-    );
+    assert_eq!(monthly.next_after(at("2027-01-31T09:00"), &tz()), Some(at("2027-02-28T09:00")));
+    assert_eq!(monthly.next_after(at("2027-02-28T09:00"), &tz()), Some(at("2027-03-31T09:00")));
+    assert_eq!(repeat(Rule::Weekly(vec![]), 9, 0).next_after(at("2027-01-01T00:00"), &tz()), None);
 }
 
 #[test]
@@ -111,24 +85,14 @@ fn nothing_fires_early() {
 fn a_missed_one_off_arrives_late_however_old() {
     let r = one_off("2027-01-05T19:00");
     let (event, _) = due(&r, at("2027-01-09T08:00"), &tz(), true).unwrap();
-    assert_eq!(
-        event,
-        Event::Alert {
-            late_since: Some(at("2027-01-05T19:00"))
-        }
-    );
+    assert_eq!(event, Event::Alert { late_since: Some(at("2027-01-05T19:00")) });
 }
 
 #[test]
 fn missed_recurring_reminders_send_one_catch_up() {
     let r = recurring(repeat(Rule::Daily, 9, 0), "2027-01-05T09:00");
     let (event, after) = due(&r, at("2027-01-08T10:00"), &tz(), true).unwrap();
-    assert_eq!(
-        event,
-        Event::Alert {
-            late_since: Some(at("2027-01-08T09:00"))
-        }
-    );
+    assert_eq!(event, Event::Alert { late_since: Some(at("2027-01-08T09:00")) });
     assert_eq!(after.next_at, Some(at("2027-01-09T09:00")));
 }
 
@@ -186,18 +150,12 @@ fn reminders_survive_a_restart() {
 fn undo_reverts_create_change_and_delete() {
     let store = Store::in_memory().unwrap();
     let made = store.create(1, &one_off("2027-01-05T19:00")).unwrap();
-    let edited = Reminder {
-        text: "post two letters".into(),
-        ..made.clone()
-    };
+    let edited = Reminder { text: "post two letters".into(), ..made.clone() };
     store.change(2, &edited).unwrap();
     store.delete(3, made.id).unwrap();
 
     assert_eq!(store.undo(|_| {}).unwrap(), vec![(made.id, Some(edited))]);
-    assert_eq!(
-        store.undo(|_| {}).unwrap(),
-        vec![(made.id, Some(made.clone()))]
-    );
+    assert_eq!(store.undo(|_| {}).unwrap(), vec![(made.id, Some(made.clone()))]);
     assert_eq!(store.undo(|_| {}).unwrap(), vec![(made.id, None)]);
     assert!(store.undo(|_| {}).unwrap().is_empty());
 }

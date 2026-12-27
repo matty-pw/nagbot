@@ -49,9 +49,7 @@ impl Repeat {
         // Every valid rule matches within 31 days; 62 leaves plenty of room.
         (0..62).find_map(|offset| {
             let date = first.checked_add(offset.days()).ok()?;
-            let at = self
-                .matches(date)
-                .then(|| to_instant(date, self.time, tz))??;
+            let at = self.matches(date).then(|| to_instant(date, self.time, tz))??;
             (at > after).then_some(at)
         })
     }
@@ -92,9 +90,7 @@ fn day_name(day: i8) -> &'static str {
 /// time that doesn't exist moves an hour later. When they go back, a time that
 /// happens twice means the first one.
 pub fn to_instant(date: Date, time: Time, tz: &TimeZone) -> Option<Timestamp> {
-    let zoned = tz
-        .to_ambiguous_zoned_datetime(date.to_datetime(time))
-        .compatible();
+    let zoned = tz.to_ambiguous_zoned_datetime(date.to_datetime(time)).compatible();
     zoned.ok().map(|z| z.timestamp())
 }
 
@@ -106,9 +102,7 @@ pub fn on_or_after(from: Date, weekday: Weekday) -> Date {
 
 /// For example "Mon 28 Dec 2026 at 19:00".
 pub fn format_when(at: Timestamp, tz: &TimeZone) -> String {
-    at.to_zoned_datetime(tz.clone())
-        .strftime("%a %-d %b %Y at %H:%M")
-        .to_string()
+    at.to_zoned_datetime(tz.clone()).strftime("%a %-d %b %Y at %H:%M").to_string()
 }
 
 pub fn is_quiet(at: Timestamp, tz: &TimeZone) -> bool {
@@ -128,12 +122,7 @@ pub enum Event {
 
 /// Decides what, if anything, a reminder needs right now, and what it should
 /// look like afterwards. The caller saves that only once the message is sent.
-pub fn due(
-    r: &Reminder,
-    now: Timestamp,
-    tz: &TimeZone,
-    nagging: bool,
-) -> Option<(Event, Reminder)> {
+pub fn due(r: &Reminder, now: Timestamp, tz: &TimeZone, nagging: bool) -> Option<(Event, Reminder)> {
     let mut after = r.clone();
     let mut fired_for: Option<Timestamp> = None;
 
