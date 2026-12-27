@@ -50,9 +50,11 @@ pub fn set_gentle(store: &Store, on: bool) -> Result<()> {
 pub fn describe(level: i64) -> &'static str {
     match level {
         0 => "cheerful, dry and slightly cheeky",
-        1 => "a bit miffed, with raised eyebrows",
-        2 => "properly annoyed and sarcastic, and tired of excuses",
-        3 => "very annoyed: blunt, exasperated, and keeping count of the excuses",
-        _ => "completely fed up: theatrical outrage at yet another excuse",
+        1 => "miffed. Raise an eyebrow at them. Don't encourage or praise",
+        2 => "properly annoyed. Be sarcastic about their excuses. No encouragement, no pep talk",
+        3 => {
+            "very annoyed. Be blunt and exasperated, and point out how many excuses you've heard. No encouragement"
+        }
+        _ => "completely fed up. Theatrical outrage at yet another excuse. No encouragement at all",
     }
 }

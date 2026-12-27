@@ -27,8 +27,8 @@ impl Clock for FakeClock {
     }
 }
 
-/// Plays back scripted tool calls. Banter requests get a fixed line, so a
-/// script only has to list the interesting part.
+/// Plays back scripted tool calls. Requests for a line to go with a reminder
+/// get a fixed answer.
 #[derive(Default)]
 struct FakeModel {
     script: RefCell<VecDeque<Reply>>,
@@ -242,8 +242,105 @@ async fn gives_up_politely_after_repeated_nonsense() {
 #[tokio::test]
 async fn false_claims_are_corrected() {
     let w = World::new();
-    let reply = w.model_says("remind me to eat at 6pm", "I've set that for you!").await;
-    assert_has!(reply, "Nothing has actually been saved");
+    let claim = |text: &str| Reply { text: text.into(), calls: vec![] };
+    // It lies twice, once by copying the app's own format, then does the job.
+    w.0.model.script.borrow_mut().push_back(claim("I've set that for you!"));
+    w.0.model.script.borrow_mut().push_back(claim("✅ Saved #9 eat"));
+    let reply =
+        w.say("remind me to eat at 6pm", &[("create_reminder", r#"{"text":"eat","time":"18:00"}"#)]).await;
+    assert_has!(reply, "Saved #1 eat");
+
+    // If it never does the job, the claim is never shown.
+    for _ in 0..3 {
+        w.0.model.script.borrow_mut().push_back(claim("✅ Done: #1 eat"));
+    }
+    assert_has!(w.tell("I ate already").await, "nothing has changed");
+    assert_eq!(w.count(), 1);
+}
+
+#[tokio::test]
+async fn chat_goes_through_the_reply_tool() {
+    let w = World::new();
+    let reply = w.say("how are you?", &[("reply", r#"{"text":"Busy. Unlike you."}"#)]).await;
+    assert_eq!(reply, "Busy. Unlike you.");
+}
+
+#[tokio::test]
+async fn a_lazy_excuse_alone_does_not_earn_a_snooze() {
+    let w = World::new();
+    w.say("study at 1pm", &[("create_reminder", r#"{"text":"study","time":"13:00"}"#)]).await;
+    w.wait(60).await;
+    let snooze = RawCall { id: "c".into(), name: "snooze_reminder".into(), arguments: "{}".into() };
+    w.0.model.script.borrow_mut().push_back(Reply { text: String::new(), calls: vec![snooze] });
+    let reply = w.say("I'm too lazy", &[("reply", r#"{"text":"No. Up. Now."}"#)]).await;
+    assert_eq!(reply, "No. Up. Now.");
+    assert_eq!(w.wait(20).await.len(), 1, "so it still nags");
+}
+
+#[tokio::test]
+async fn missing_one_day_cannot_cancel_the_repeat() {
+    let w = World::new();
+    w.say("gym at 6pm daily", &[("create_reminder", r#"{"text":"gym","time":"18:00","repeat":"daily"}"#)])
+        .await;
+    let wrong = RawCall {
+        id: "c".into(),
+        name: "edit_reminder".into(),
+        arguments: r#"{"id":1,"repeat":"none"}"#.into(),
+    };
+    w.0.model.script.borrow_mut().push_back(Reply { text: String::new(), calls: vec![wrong] });
+    let reply = w.say("no gym for me today", &[("complete_reminder", r#"{"id":1,"skip_today":true}"#)]).await;
+    assert_has!(reply, "Skipped for today", "every day at 18:00");
+}
+
+#[tokio::test]
+async fn an_edit_that_changes_nothing_is_not_reported_as_a_change() {
+    let w = World::new();
+    w.say("gym at 6pm daily", &[("create_reminder", r#"{"text":"gym","time":"18:00","repeat":"daily"}"#)])
+        .await;
+    let empty = RawCall {
+        id: "c".into(),
+        name: "edit_reminder".into(),
+        arguments: r#"{"id":1,"text":"gym"}"#.into(),
+    };
+    w.0.model.script.borrow_mut().push_back(Reply { text: String::new(), calls: vec![empty] });
+    let reply = w.say("move gym to 8pm", &[("edit_reminder", r#"{"id":1,"time":"20:00"}"#)]).await;
+    assert_has!(reply, "every day at 20:00");
+}
+
+#[tokio::test]
+async fn this_evening_is_not_tomorrow() {
+    let w = World::new();
+    let wrong = r#"{"text":"football","day":"tomorrow","time":"19:45"}"#;
+    let call = RawCall { id: "c".into(), name: "create_reminder".into(), arguments: wrong.into() };
+    w.0.model.script.borrow_mut().push_back(Reply { text: String::new(), calls: vec![call] });
+    let right = r#"{"text":"football","day":"today","time":"19:45"}"#;
+    let reply = w.say("football at quarter to 8 this evening", &[("create_reminder", right)]).await;
+    assert_has!(reply, "Mon 4 Jan 2027 at 19:45");
+}
+
+#[tokio::test]
+async fn an_invented_start_day_is_ignored() {
+    let w = World::new();
+    let reply = w
+        .say(
+            "every day at 8am, vitamins",
+            &[("create_reminder", r#"{"text":"vitamins","day":"monday","time":"08:00","repeat":"daily"}"#)],
+        )
+        .await;
+    assert_has!(reply, "Tue 5 Jan 2027 at 08:00");
+}
+
+#[tokio::test]
+async fn unsupported_repeats_are_refused() {
+    let w = World::new();
+    let reply = w
+        .say(
+            "remind me every 3 hours to drink",
+            &[("create_reminder", r#"{"text":"drink","in_minutes":180}"#)],
+        )
+        .await;
+    assert_has!(reply, "can only repeat daily");
+    assert_eq!(w.count(), 0);
 }
 
 #[tokio::test]
@@ -418,11 +515,31 @@ async fn works_without_the_model() {
 }
 
 #[tokio::test]
-async fn banter_with_numbers_is_dropped() {
+async fn remarks_are_shown_unless_they_state_numbers_or_fake_a_confirmation() {
     let w = World::new();
-    *w.0.model.banter.borrow_mut() = "See you at 9:30!".into();
-    let reply = w.say("study at 1pm", &[("create_reminder", r#"{"text":"study","time":"13:00"}"#)]).await;
-    assert!(reply.starts_with("✅"), "{reply}");
+    let call = |remark: &str| format!(r#"{{"text":"study","time":"13:00","remark":"{remark}"}}"#);
+    let reply = w.say("study at 1pm", &[("create_reminder", &call("About time."))]).await;
+    assert!(reply.starts_with("About time.\n\n✅"), "{reply}");
+    for bad in ["See you at 9:30!", "✅ Deleted everything"] {
+        let reply = w.say("study at 1pm", &[("create_reminder", &call(bad))]).await;
+        assert!(reply.starts_with("✅ Saved"), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn again_at_four_means_the_one_that_just_went_off() {
+    let w = World::new();
+    w.say(
+        "gym at 6pm, study at 1pm",
+        &[
+            ("create_reminder", r#"{"text":"gym","time":"18:00"}"#),
+            ("create_reminder", r#"{"text":"study","time":"13:00"}"#),
+        ],
+    )
+    .await;
+    w.wait(60).await;
+    let reply = w.say("remind me again at 4pm", &[("snooze_reminder", r#"{"id":1,"time":"16:00"}"#)]).await;
+    assert_has!(reply, "Snoozed #2 study", "16:00");
 }
 
 #[tokio::test]

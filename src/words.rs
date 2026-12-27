@@ -214,14 +214,65 @@ pub fn check_time(proposed: Time, message: &str) -> Check {
             _ => {}
         }
     }
-    ambiguous.map_or(Check::NotSaid, |(am, pm)| Check::Ambiguous(am, pm))
+    if let Some((am, pm)) = ambiguous {
+        return Check::Ambiguous(am, pm);
+    }
+    // Models misread "half 9" as 20:30. If the user gave one time and the model
+    // is within an hour of it, the user's version wins.
+    if let [mention] = clock_mentions(message).as_slice() {
+        let minutes = |t: &Time| (i32::from(t.hour()) % 12) * 60 + i32::from(t.minute());
+        let close = |t: &Time| {
+            let gap = (minutes(t) - minutes(&proposed)).abs();
+            gap.min(720 - gap) <= 60
+        };
+        match mention.options.as_slice() {
+            [only] if close(only) => return Check::Clear(*only),
+            [am, pm] if close(am) => return Check::Ambiguous(*am, *pm),
+            _ => {}
+        }
+    }
+    Check::NotSaid
+}
+
+/// "every 3 hours", "every other week", "yearly": patterns we can't store.
+/// Checked here because models quietly turn them into something else.
+pub fn unsupported_repeat(message: &str) -> bool {
+    regex!(
+        r"\b(hourly|fortnightly|yearly|annually|every (hour|minute|year|fortnight)|every (\d+|other|second|few|couple of|half an?) ?(min|hour|hr|day|week|month|year|mon|tue|wed|thu|fri|sat|sun)\w*)\b"
+    )
+    .is_match(&normalise(message))
+}
+
+/// Whether the message asks for a repeating reminder to stop repeating.
+pub fn wants_once(message: &str) -> bool {
+    regex!(r"\b(once|one[- ]?off|one time|single|repeat\w*|recurring|not every)\b")
+        .is_match(&message.to_lowercase())
+}
+
+/// Whether the message asks to be reminded again, rather than just moaning.
+pub fn wants_delay(message: &str) -> bool {
+    regex!(r"\b(later|again|snooze|not now|not yet|in a (bit|while|minute|sec)|another|more time|give me|wait|tonight|after|tomorrow)\b")
+        .is_match(&message.to_lowercase())
+        || !durations(message).is_empty()
+        || !clock_mentions(message).is_empty()
+}
+
+/// "12 january", "jan 12th" and similar, as (month, day).
+pub fn month_and_day(text: &str) -> Option<(i8, i8)> {
+    let text = text.to_lowercase();
+    let month = regex!(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)").find(&text)?.as_str();
+    const MONTHS: [&str; 12] =
+        ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let number = MONTHS.iter().position(|m| *m == month)? + 1;
+    let day = regex!(r"\b(\d{1,2})(?:st|nd|rd|th)?\b").captures(&text)?[1].parse().ok()?;
+    Some((i8::try_from(number).ok()?, day))
 }
 
 /// Durations in the message, in minutes: "an hour and a half" is 90.
 pub fn durations(message: &str) -> Vec<i64> {
     let text = normalise(message);
     regex!(
-        r"\b(\d+(?:\.\d+)?|half an?|a couple of|couple of|an?)\s*(minutes?|mins?|m|hours?|hrs?|h|days?|weeks?)(?:\s*(?:and )?(?:(a half)|(\d+)\s*(?:minutes?|mins?|m)?))?\b"
+        r"\b(\d+(?:\.\d+)?|half an?|a couple of|couple of|an?)\s*(?:more )?(minutes?|mins?|m|hours?|hrs?|h|days?|weeks?)(?:\s*(?:and )?(?:(a half)|(\d+)\s*(?:minutes?|mins?|m)?))?\b"
     )
     .captures_iter(&text)
     .filter_map(|c| {
@@ -317,6 +368,36 @@ pub fn is_undo(message: &str) -> bool {
 /// "delete 3", "#3" or "3" as an answer to "which one?".
 pub fn bare_number(message: &str) -> Option<i64> {
     regex!(r"^\s*(?:the |number )*#?(\d{1,9})[.!]?\s*$").captures(message)?.get(1)?.as_str().parse().ok()
+}
+
+/// "delete 2", "#2" or "number 2", but not "in 2 hours".
+pub fn names_id(message: &str, id: i64) -> bool {
+    let text = message.to_lowercase();
+    let marked = regex!(
+        r"(?:#|\b(?:number|no|reminder|delete|done|snooze|skip|edit|remove)\s+#?)(\d{1,9})\b(\s*[a-z]+)?"
+    )
+    .captures_iter(&text)
+    .any(|c| c[1].parse() == Ok(id) && !c.get(2).is_some_and(|m| is_unit(m.as_str())));
+    marked || bare_number(message) == Some(id)
+}
+
+fn is_unit(word: &str) -> bool {
+    regex!(r"^\s*(m|mins?|minutes?|h|hrs?|hours?|days?|weeks?|am|pm|more)$").is_match(word)
+}
+
+/// "not today", "no gym today": this occurrence is off, rather than delayed.
+pub fn skips_today(message: &str) -> bool {
+    regex!(r"\b(not?|skip\w*|won't|can't|cannot|isn't)\b.*\btoday\b")
+        .is_match(&message.to_lowercase().replace('’', "'"))
+        && !message.to_lowercase().contains("later")
+        && durations(message).is_empty()
+        && clock_mentions(message).is_empty()
+}
+
+/// Whether the message names a particular day to start from.
+pub fn mentions_a_day(message: &str) -> bool {
+    regex!(r"\b(today|tonight|tomorrow|(mon|tues|wednes|thurs|fri|satur|sun)days?|next|from|start\w*|\d{1,2}(st|nd|rd|th)|jan\w*|feb\w*|mar(ch)?|apr\w*|may|june?|july?|aug\w*|sep\w*|oct\w*|nov\w*|dec\w*)\b")
+        .is_match(&message.to_lowercase())
 }
 
 /// Whether the message shares a meaningful word with a reminder's text.
@@ -419,10 +500,37 @@ mod tests {
     }
 
     #[test]
+    fn corrects_a_misread_time_but_not_a_different_one() {
+        let half_nine = time(21, 30, 0, 0);
+        assert_eq!(check_time(time(20, 30, 0, 0), "at half 9 tonight"), Check::Clear(half_nine));
+        assert_eq!(check_time(time(9, 0, 0, 0), "tomorrow, about the 5pm meeting"), Check::NotSaid);
+    }
+
+    #[test]
+    fn spots_unsupported_repeats() {
+        for message in
+            ["every 3 hours", "every three hours", "every other week", "hourly", "every second monday"]
+        {
+            assert!(unsupported_repeat(message), "{message}");
+        }
+        for message in ["every day", "every monday", "every weekday at 7", "every month", "in 3 hours"] {
+            assert!(!unsupported_repeat(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn reads_month_names() {
+        assert_eq!(month_and_day("12 January"), Some((1, 12)));
+        assert_eq!(month_and_day("Dec 3rd"), Some((12, 3)));
+        assert_eq!(month_and_day("friday"), None);
+    }
+
+    #[test]
     fn reads_durations() {
         for (message, expected) in [
             ("in 20 minutes", vec![20]),
             ("in 20 mins", vec![20]),
+            ("give me 10 more minutes", vec![10]),
             ("in an hour", vec![60]),
             ("in an hour and a half", vec![90]),
             ("half an hour", vec![30]),
@@ -463,6 +571,10 @@ mod tests {
         assert!(is_undo("undo that!") && !is_undo("remind me to undo the bolts"));
         assert_eq!(bare_number("#12"), Some(12));
         assert_eq!(bare_number("at 7"), None);
+        assert!(names_id("delete 2", 2) && names_id("the #2 one", 2) && names_id("2", 2));
+        assert!(!names_id("again in 2 hours", 2) && !names_id("snooze 2 hours", 2));
+        assert!(skips_today("no gym for me today") && skips_today("not today"));
+        assert!(!skips_today("not now, later today") && !skips_today("today at 5pm"));
         assert!(mentions_text("finished revising", "revise chemistry"));
         assert!(!mentions_text("done", "revise chemistry"));
         assert_eq!(pick_half("evening", time(7, 0, 0, 0), time(19, 0, 0, 0)), Some(time(19, 0, 0, 0)));

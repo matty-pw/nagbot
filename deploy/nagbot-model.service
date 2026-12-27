@@ -1,0 +1,28 @@
+[Unit]
+Description=Model server for Nagbot (localhost only)
+
+[Service]
+User=nagbot-model
+Group=nagbot-model
+SupplementaryGroups=video render
+# "+" runs this one line as root: it creates the GPU device files after a boot.
+ExecStartPre=+/usr/bin/nvidia-modprobe -c0 -u
+# 127.0.0.1 keeps it off the network. Don't change it to 0.0.0.0.
+ExecStart=/opt/nagbot/bin/llama-server --model /opt/nagbot/models/model.gguf \
+    --host 127.0.0.1 --port 8080 --ctx-size 4096 --parallel 1 \
+    --n-gpu-layers all --cache-ram 512 --jinja
+StateDirectory=nagbot-model
+WorkingDirectory=/var/lib/nagbot-model
+Environment=HOME=/var/lib/nagbot-model
+Restart=always
+RestartSec=10
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

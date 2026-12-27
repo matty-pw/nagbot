@@ -1,0 +1,34 @@
+[Unit]
+Description=Nagbot reminder bot
+Wants=network-online.target
+After=network-online.target nagbot-model.service
+
+[Service]
+User=nagbot
+Group=nagbot
+ExecStart=/opt/nagbot/bin/nagbot
+# Owned by root, mode 600: systemd reads it, other users can't.
+EnvironmentFile=/etc/nagbot.env
+# Creates /var/lib/nagbot, the only place the bot can write.
+StateDirectory=nagbot
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/nagbot
+UMask=0077
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

@@ -34,7 +34,7 @@ pub struct Reply {
 /// require the future to be `Send`; we run on one task, so we never need to.)
 #[allow(async_fn_in_trait)]
 pub trait Model {
-    async fn chat(&self, messages: &[Message], with_tools: bool) -> Result<Reply>;
+    async fn chat(&self, messages: &[Message], use_tools: bool) -> Result<Reply>;
 }
 
 pub struct OpenAiModel {
@@ -57,20 +57,24 @@ impl OpenAiModel {
 }
 
 impl Model for OpenAiModel {
-    async fn chat(&self, messages: &[Message], with_tools: bool) -> Result<Reply> {
-        let mut body = json!({
+    async fn chat(&self, messages: &[Message], use_tools: bool) -> Result<Reply> {
+        let body = json!({
             "model": self.name,
             "messages": messages.iter().map(to_json).collect::<Vec<_>>(),
             // Precise for tool calls, looser for jokes.
-            "temperature": if with_tools { 0.2 } else { 0.8 },
-            "max_tokens": if with_tools { 400 } else { 120 },
+            "temperature": if use_tools { 0.2 } else { 0.8 },
+            "max_tokens": if use_tools { 400 } else { 120 },
             // Turn "thinking" off: the first is for llama.cpp, the second for Ollama.
             "chat_template_kwargs": { "enable_thinking": false },
             "reasoning_effort": "none",
+            // The tools are sent even when unused, so that every request starts
+            // with the same text and the server can reuse its cached work.
+            "tools": tools::definitions(),
+            // Small models like to chat about an action instead of taking it.
+            // Making them always pick a tool (one of which is "reply") stops
+            // that. Servers that don't support this ignore it.
+            "tool_choice": if use_tools { "required" } else { "none" },
         });
-        if with_tools {
-            body["tools"] = tools::definitions();
-        }
         let response = self
             .http
             .post(&self.url)

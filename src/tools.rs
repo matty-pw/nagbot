@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::llm::RawCall;
 use crate::schedule::{self, Repeat, Rule, format_when, on_or_after, to_instant};
 use crate::store::{Reminder, Store};
-use crate::words::{self, Check};
+use crate::words::{self, Check, Excuse};
 
 const DEFAULT_SNOOZE_MINS: i64 = 45;
 const MAX_TEXT: usize = 200;
@@ -26,6 +26,8 @@ pub enum Tool {
     Complete,
     Delete,
     Undo,
+    /// Just talk. Handled by the bot, since it changes nothing.
+    Reply,
 }
 
 /// One struct for every tool keeps the parsing simple. Unknown fields are
@@ -43,6 +45,8 @@ pub struct Args {
     pub day_of_month: Option<i8>,
     pub skip_today: Option<bool>,
     pub reason: Option<String>,
+    /// A line in character, shown above the confirmation.
+    pub remark: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,7 +96,7 @@ fn invalid<T>(message: impl Into<String>) -> Result<T, Stop> {
 
 pub fn definitions() -> Value {
     let id = json!({ "type": "integer", "description": "Reminder number from the list. Leave out if unsure which one." });
-    let day = json!({ "type": "string", "description": "today, tomorrow, a weekday like friday, or YYYY-MM-DD. Leave out if the user gave no day." });
+    let day = json!({ "type": "string", "description": "today, tomorrow, day after tomorrow, a weekday like friday, or a date like 12 january. Leave out if the user gave no day." });
     let time =
         json!({ "type": "string", "description": "24-hour HH:MM. Only if the user gave a clock time." });
     let in_minutes = json!({ "type": "integer", "description": "For 'in 20 minutes' or 'in 2 hours': the delay in minutes. Don't combine with time." });
@@ -100,7 +104,10 @@ pub fn definitions() -> Value {
         json!({ "type": "string", "enum": ["none", "daily", "weekdays", "weekends", "weekly", "monthly"] });
     let days = json!({ "type": "array", "items": { "type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }, "description": "Only for weekly" });
     let day_of_month = json!({ "type": "integer", "description": "Only for monthly" });
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+    let tool = |name: &str, description: &str, mut properties: Value, required: &[&str]| {
+        if !matches!(name, "reply" | "list_reminders") {
+            properties["remark"] = json!({ "type": "string", "description": "One short sentence to the user, in your current mood. No times, dates or numbers." });
+        }
         json!({ "type": "function", "function": {
             "name": name,
             "description": description,
@@ -155,6 +162,14 @@ pub fn definitions() -> Value {
             &[]
         ),
         tool("undo", "Reverse the last change.", json!({}), &[]),
+        tool(
+            "reply",
+            "Say something without changing any reminder: small talk, answering a question, or pushing back on an excuse.",
+            json!({
+                "text": { "type": "string" },
+            }),
+            &["text"]
+        ),
     ])
 }
 
@@ -168,6 +183,7 @@ pub fn parse(raw: &RawCall) -> Result<Call, String> {
         "complete_reminder" => Tool::Complete,
         "delete_reminder" => Tool::Delete,
         "undo" => Tool::Undo,
+        "reply" => Tool::Reply,
         _ => return Err("There is no tool with that name.".into()),
     };
     let fields: Map<String, Value> = match raw.arguments.trim() {
@@ -221,10 +237,23 @@ impl Context<'_> {
             Tool::Complete => self.complete(call),
             Tool::Delete => self.delete(call),
             Tool::Undo => self.undo(),
+            Tool::Reply => invalid("reply changes nothing."),
         }
     }
 
+    fn check_repeat(&self) -> Result<(), Stop> {
+        if words::unsupported_repeat(self.said) {
+            return Err(Stop::Tell(
+                "I can only repeat daily, on chosen days of the week, or monthly, so I haven't \
+                 changed anything."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn create(&self, call: &Call) -> Result<String, Stop> {
+        self.check_repeat()?;
         let text = clean_text(call.args.text.as_deref().unwrap_or(""))?;
         let (next_at, repeat) = self.when(call, None)?;
         let new = Reminder { text, repeat, next_at: Some(next_at), ..Default::default() };
@@ -245,6 +274,14 @@ impl Context<'_> {
             || a.days.is_some()
             || a.day_of_month.is_some();
         if moves {
+            self.check_repeat()?;
+            let to_once = matches!(a.repeat.as_deref(), Some("none" | "once"));
+            if to_once && r.repeat.is_some() && !words::wants_once(self.said) {
+                return invalid(
+                    "That would stop it repeating, which they didn't ask for. To miss just today, use \
+                     complete_reminder with skip_today true.",
+                );
+            }
             let (next_at, repeat) = self.when(call, Some(&r))?;
             r.next_at = Some(next_at);
             r.repeat = repeat;
@@ -252,11 +289,22 @@ impl Context<'_> {
         } else if a.text.is_none() {
             return invalid("Say what to change: text, day, time or repeat.");
         }
+        if self.store.get(r.id)?.as_ref() == Some(&r) {
+            return invalid("That changes nothing. Give the new text, day, time or repeat they asked for.");
+        }
         let saved = self.store.change(self.group, &r)?;
         Ok(format!("✏️ Changed {}", self.describe(&saved)))
     }
 
     fn snooze(&self, call: &Call) -> Result<String, Stop> {
+        if words::excuse(self.said) == Some(Excuse::Lazy) && !words::wants_delay(self.said) {
+            return invalid("They made an excuse but didn't ask for a delay. Use reply to push back.");
+        }
+        if words::skips_today(self.said) {
+            return invalid(
+                "They are skipping today, not delaying. Use complete_reminder with skip_today true.",
+            );
+        }
         let mut r = self.pick(call)?;
         let a = &call.args;
         let until = if a.time.is_some() {
@@ -426,13 +474,19 @@ impl Context<'_> {
 
         // The model picked one. Was it a guess between equals?
         let said_which = call.target_settled
-            || self.said.contains(|c: char| c.is_ascii_digit())
+            || words::names_id(self.said, id)
             || self
                 .said
                 .to_lowercase()
                 .split_whitespace()
                 .any(|w| matches!(w, "all" | "both" | "everything"));
         if !said_which {
+            // "Remind me again at 4" is about the one that just went off.
+            if let (true, [], [only], false) =
+                (answers_alert, named.as_slice(), waiting.as_slice(), chosen.waiting)
+            {
+                return Ok((*only).clone());
+            }
             if named.len() > 1 && named.iter().any(|r| r.id == id) {
                 return Err(self.ask_which(named.into_iter()));
             }
@@ -506,7 +560,9 @@ impl Context<'_> {
         if let Some(rule) = rule {
             let repeat = Repeat { rule, time };
             // "every weekday starting monday" begins from that date.
+            // Models add a start day nobody mentioned, so check for one.
             let start = day
+                .filter(|_| words::mentions_a_day(self.said))
                 .and_then(|d| to_instant(d, Time::midnight(), self.tz))
                 .map(|at| at - SignedDuration::from_secs(1))
                 .map_or(self.now, |at| at.max(self.now));
@@ -586,6 +642,12 @@ impl Context<'_> {
             .filter(|w| w.len() >= 6 && w.ends_with("day"))
             .filter_map(parse_weekday)
             .collect();
+        let said_today = ["today", "tonight", "this morning", "this afternoon", "this evening"]
+            .iter()
+            .any(|word| said.contains(word));
+        if said_today && named.is_empty() && !said.contains("tomorrow") && day == "tomorrow" {
+            return invalid("The user said today, not tomorrow. Use today as day.");
+        }
         match day.as_str() {
             "today" | "tonight" => return Ok(today),
             "tomorrow" => return Ok(today.saturating_add(1.day())),
@@ -599,6 +661,16 @@ impl Context<'_> {
             } else {
                 date
             });
+        }
+        if day == "day after tomorrow" || day == "the day after tomorrow" {
+            return Ok(today.saturating_add(2.days()));
+        }
+        if let Some((month, number)) = words::month_and_day(&day) {
+            let on = |year| Date::new(year, month, number).ok();
+            return match on(today.year()).filter(|d| *d >= today).or_else(|| on(today.year() + 1)) {
+                Some(date) => Ok(date),
+                None => invalid("That date doesn't exist."),
+            };
         }
         let Ok(date) = day.parse::<Date>() else {
             return invalid("day must be today, tomorrow, a weekday, or YYYY-MM-DD.");

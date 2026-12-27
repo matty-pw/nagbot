@@ -24,7 +24,7 @@ const TICK: Duration = Duration::from_secs(5);
 const BANTER_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_INPUT: usize = 1000;
 /// Kept in memory only, and small enough for a 4K context.
-const HISTORY: usize = 6;
+const HISTORY: usize = 4;
 const LISTED: usize = 20;
 const MAX_CALLS: usize = 5;
 const MODEL_TURNS: usize = 3;
@@ -46,15 +46,16 @@ const PROMPT: &str = "\
 You are Nagbot, a reminder assistant with a personality, chatting with one person.
 
 Tools:
-- Use a tool for every request to add, change, snooze, finish, skip, delete, list or undo. Never claim to have done something without calling the tool.
-- \"later\" or \"I'm busy\" about a reminder: snooze_reminder. \"done\", \"finished\": complete_reminder. \"skip today\", \"not today\": complete_reminder with skip_today true. \"move it to\", \"change it to\": edit_reminder. \"cancel\", \"get rid of\": delete_reminder.
+- Always call a tool. Only the tools change anything, so never use reply to say you have done something.
+- Reminders marked WAITING have just gone off. Short answers such as \"done\" or \"later\" are about those.
+- \"later\" or \"I'm busy\" about a reminder: snooze_reminder. \"done\", \"finished\": complete_reminder. \"skip today\", \"not today\", \"no gym today\": complete_reminder with skip_today true. \"move it to\", \"change it to\": edit_reminder. \"cancel\", \"get rid of\": delete_reminder.
 - Copy times as the user gave them. Never invent a time or a day. British \"half 7\" means 7:30.
 - If they gave no time for a new reminder, still call create_reminder without a time; the app will ask.
 - Several requests in one message need several tool calls.
-- If they only make an excuse (\"too lazy\", \"can't be bothered\") without asking for a delay, don't call a tool: push back and tell them to get on with it.
-- Repeats can only be daily, on chosen weekdays, or monthly. If asked for anything else, say so.
+- If they only make an excuse (\"too lazy\", \"can't be bothered\") without asking for a delay, use reply: push back and tell them to get on with it.
+- Repeats can only be daily, on chosen weekdays, or monthly. If asked for anything else, use reply to say so.
 
-Style: one or two short sentences, plain text, British English. Don't state times or dates: the app shows them. \
+Give a remark with every change. Style: one or two short sentences, plain text, British English. Don't state times or dates: the app shows them. \
 Tease them about the excuse, never about who they are, their looks, their health or their intelligence. \
 If they seem upset, unwell or struggling, drop the act completely and be kind.";
 
@@ -63,11 +64,20 @@ struct Pending {
     need: Need,
 }
 
+/// One exchange. The model sees its past tool calls as tool calls, never the
+/// app's formatted confirmations: shown those, it starts writing fake ones.
+struct Turn {
+    said: String,
+    calls: Vec<RawCall>,
+    reply: String,
+}
+
 #[derive(Default)]
 struct Memory {
-    /// (is_user, text)
-    history: VecDeque<(bool, String)>,
+    history: VecDeque<Turn>,
     pending: Option<Pending>,
+    /// What the model called this turn, kept until the turn is remembered.
+    calls: Vec<RawCall>,
     /// Sending just failed, so skip the banter and retry quickly.
     send_failed: bool,
 }
@@ -143,7 +153,6 @@ impl<M: Messenger, L: Model, C: Clock> Bot<M, L, C> {
                 tracing::warn!("could not send a reminder, will retry: {error:#}");
                 continue;
             }
-            self.remember(false, &text);
             if self.store.get(reminder.id)?.as_ref() == Some(&reminder) {
                 self.store.save_quietly(&after)?;
             }
@@ -197,9 +206,7 @@ impl<M: Messenger, L: Model, C: Clock> Bot<M, L, C> {
             }
         };
         // A digit is probably a time, and only code may state those.
-        let usable =
-            !line.is_empty() && line.chars().count() <= 300 && !line.contains(|c: char| c.is_ascii_digit());
-        Ok(usable.then_some(line))
+        Ok(is_banter(&line).then_some(line))
     }
 
     // ---- Conversation -------------------------------------------------
@@ -216,8 +223,7 @@ impl<M: Messenger, L: Model, C: Clock> Bot<M, L, C> {
                     tracing::error!("could not handle a message: {error:#}");
                     "Something went wrong on my side. Check /list to see what's saved.".into()
                 });
-                self.remember(true, text);
-                self.remember(false, &reply);
+                self.remember(text, &reply);
                 reply
             }
         };
@@ -338,22 +344,25 @@ impl<M: Messenger, L: Model, C: Clock> Bot<M, L, C> {
         let said = self.words_to_check(text);
         let context = self.context(&said, now, group);
 
-        for _ in 0..MODEL_TURNS {
-            let reply = match self.model.chat(&messages, true).await {
+        for turn in 1..=MODEL_TURNS {
+            let mut reply = match self.model.chat(&messages, true).await {
                 Ok(reply) => reply,
                 Err(error) => {
                     tracing::warn!("the model is unavailable: {error:#}");
                     return self.without_model(text, now, group);
                 }
             };
-            if reply.calls.is_empty() {
-                return Ok(plain_reply(&reply.text));
-            }
+            reply.calls.truncate(MAX_CALLS);
+            self.memory.borrow_mut().calls = reply.calls.clone();
 
+            // Chat arrives through the reply tool, or as bare text from servers
+            // that don't enforce tool use.
+            let mut chat = reply.text.clone();
+            let mut remark = None;
             let mut shown = Vec::new(); // what the user will see
             let mut finished = false; // at least one change was made
             let mut errors = Vec::new(); // what the model must fix
-            for raw in reply.calls.iter().take(MAX_CALLS) {
+            for raw in &reply.calls {
                 let call = match tools::parse(raw) {
                     Ok(call) => call,
                     Err(why) => {
@@ -361,6 +370,11 @@ impl<M: Messenger, L: Model, C: Clock> Bot<M, L, C> {
                         continue;
                     }
                 };
+                if call.tool == Tool::Reply {
+                    chat = call.args.text.unwrap_or_default();
+                    continue;
+                }
+                remark = remark.or(call.args.remark.clone());
                 match context.run(&call) {
                     Ok(done) => {
                         self.note_mood(&call, excuse, now)?;
@@ -388,9 +402,25 @@ impl<M: Messenger, L: Model, C: Clock> Bot<M, L, C> {
                 }
                 let facts = shown.join("\n");
                 let asking = self.memory.borrow().pending.is_some();
-                let banter =
-                    if finished && !asking { self.banter(&aftermath(text, excuse)).await? } else { None };
+                let wanted = finished && !asking && !mood::is_gentle(&self.store)?;
+                let banter = remark.filter(|line| wanted && is_banter(line));
                 return Ok(join(banter, &facts));
+            }
+            if errors.is_empty() {
+                if !claims_a_change(&chat) {
+                    return Ok(plain_reply(&chat));
+                }
+                if turn == MODEL_TURNS {
+                    break;
+                }
+                // It says it did something, but it called nothing that could.
+                messages.push(Message::Assistant { text: chat, calls: Vec::new() });
+                messages.push(Message::User(
+                    "[That changed nothing: you only talked about it. Call the right tool now, or \
+                     use reply without claiming to have done anything.]"
+                        .into(),
+                ));
+                continue;
             }
             tracing::debug!("the model made an invalid tool call; asking it to retry");
             messages.push(Message::Assistant { text: reply.text.clone(), calls: reply.calls.clone() });
@@ -402,12 +432,17 @@ impl<M: Messenger, L: Model, C: Clock> Bot<M, L, C> {
     fn prompt(&self, text: &str, now: Timestamp, excuse: Option<Excuse>) -> Result<Vec<Message>> {
         // The fixed part comes first so the server can cache it between messages.
         let mut messages = vec![Message::System(PROMPT.into())];
-        for (is_user, text) in &self.memory.borrow().history {
-            messages.push(if *is_user {
-                Message::User(text.clone())
-            } else {
-                Message::Assistant { text: text.clone(), calls: Vec::new() }
-            });
+        for turn in &self.memory.borrow().history {
+            messages.push(Message::User(turn.said.clone()));
+            messages.push(Message::Assistant { text: String::new(), calls: turn.calls.clone() });
+            messages.extend(turn.calls.iter().map(|call| Message::ToolResult {
+                call_id: call.id.clone(),
+                text: if turn.reply.contains('?') {
+                    format!("The user was asked: {}", turn.reply)
+                } else {
+                    "OK".into()
+                },
+            }));
         }
         let all = self.store.list()?;
         let mut list: Vec<_> = all.iter().take(LISTED).map(|r| tools::brief(r, &self.tz)).collect();
@@ -432,12 +467,8 @@ impl<M: Messenger, L: Model, C: Clock> Bot<M, L, C> {
     /// The words a time must appear in. If we just asked a question, the time
     /// may be in the message before it.
     fn words_to_check(&self, text: &str) -> String {
-        let memory = self.memory.borrow();
-        let mut recent = memory.history.iter().rev();
-        match (recent.next(), recent.next()) {
-            (Some((false, question)), Some((true, earlier))) if question.contains('?') => {
-                format!("{text} . {earlier}")
-            }
+        match self.memory.borrow().history.back() {
+            Some(last) if last.reply.contains('?') => format!("{text} . {}", last.said),
             _ => text.to_owned(),
         }
     }
@@ -459,9 +490,16 @@ impl<M: Messenger, L: Model, C: Clock> Bot<M, L, C> {
             .into())
     }
 
-    fn remember(&self, is_user: bool, text: &str) {
+    fn remember(&self, said: &str, reply: &str) {
+        let short = |text: &str| text.chars().take(300).collect::<String>();
         let mut memory = self.memory.borrow_mut();
-        memory.history.push_back((is_user, text.chars().take(300).collect()));
+        let mut calls = std::mem::take(&mut memory.calls);
+        if calls.is_empty() {
+            // Code answered this one. Say so, without wording it could copy.
+            let arguments = r#"{"text":"(The app dealt with this.)"}"#.into();
+            calls.push(RawCall { id: "app".into(), name: "reply".into(), arguments });
+        }
+        memory.history.push_back(Turn { said: short(said), calls, reply: short(reply) });
         while memory.history.len() > HISTORY {
             memory.history.pop_front();
         }
@@ -505,25 +543,12 @@ fn answer_question(pending: Pending, text: &str) -> Option<Call> {
     Some(call)
 }
 
-fn aftermath(text: &str, excuse: Option<Excuse>) -> String {
-    let attitude = match excuse {
-        Some(Excuse::Busy) => " They are genuinely busy, so be understanding.",
-        Some(Excuse::Lazy) => " That was a lazy excuse. Let them know what you think of it.",
-        None => "",
-    };
-    format!("They said: \"{text}\". You have already dealt with it.{attitude} React briefly.")
-}
-
-/// A reply with no tool call can't have changed anything, so say so if the
-/// model claims otherwise.
-fn plain_reply(text: &str) -> String {
-    let text: String = text.chars().take(800).collect();
-    if text.trim().is_empty() {
-        return "I didn't catch that. Could you put it another way?".into();
-    }
-    let lower = text.to_lowercase().replace('’', "'");
-    const CLAIMS: [&str; 11] = [
+/// True if chat says that something was saved or changed. Only code may say
+/// that, so the model is made to try again.
+fn claims_a_change(text: &str) -> bool {
+    const CLAIMS: [&str; 22] = [
         "i've set",
+        "i have set",
         "i've added",
         "i've saved",
         "i've deleted",
@@ -531,14 +556,41 @@ fn plain_reply(text: &str) -> String {
         "i've moved",
         "i've changed",
         "i've updated",
+        "i've marked",
+        "i've skipped",
+        "i've removed",
+        "i've got that",
+        "i'll mark",
+        "i'll remind",
+        "i'll set",
+        "i'll snooze",
+        "i'll add",
+        "i'll nudge",
         "reminder set",
-        "i'll remind you",
-        "i have set",
+        "got yourself a reminder",
+        "i'll make sure you",
     ];
-    if CLAIMS.iter().any(|claim| lower.contains(claim)) {
-        return format!("{text}\n\n(Nothing has actually been saved or changed. Try saying it again.)");
+    let lower = text.to_lowercase().replace('’', "'");
+    CLAIMS.iter().any(|claim| lower.contains(claim)) || has_app_marks(text)
+}
+
+/// The symbols that start the app's own confirmations.
+fn has_app_marks(text: &str) -> bool {
+    ["✅", "💤", "✏", "🗑", "⏭", "↩", "⏰", "📋", "👀"].iter().any(|mark| text.contains(mark))
+}
+
+fn is_banter(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.chars().count() <= 300
+        && !text.contains(|c: char| c.is_ascii_digit())
+        && !has_app_marks(text)
+}
+
+fn plain_reply(text: &str) -> String {
+    match text.trim() {
+        "" => "I didn't catch that. Could you put it another way?".into(),
+        text => text.chars().take(800).collect(),
     }
-    text
 }
 
 fn tool_errors(calls: &[RawCall], errors: &[(&RawCall, String)]) -> Vec<Message> {
