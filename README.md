@@ -102,24 +102,52 @@ sudo ubuntu-drivers install --gpgpu
 sudo reboot
 ```
 
-Afterwards `nvidia-smi` should list the GTX 1660 Ti. If the command is missing,
-install the `nvidia-utils` package that matches the driver version.
+Afterwards `nvidia-smi` should list the GTX 1660 Ti. If the command is missing, the
+driver may still be fine: `--gpgpu` can leave the tools out. Find the driver version,
+then install the `nvidia-utils` package with the same number (and `-server` ending,
+if your driver packages have one):
+
+```sh
+cat /proc/driver/nvidia/version
+dpkg -l | grep nvidia
+sudo apt install nvidia-utils-NUMBER    # or nvidia-utils-NUMBER-server
+```
 
 ### 2. Build the model server
 
 ```sh
-sudo apt install -y git curl cmake build-essential pkg-config sqlite3 nvidia-cuda-toolkit
+sudo apt install -y git curl cmake build-essential pkg-config sqlite3
+```
+
+Ubuntu 24.04's own `nvidia-cuda-toolkit` (CUDA 12.0) is too old: the build stops at
+`CU_MEM_LOCATION_TYPE_HOST is undefined`. If you have it, remove it with
+`sudo apt remove nvidia-cuda-toolkit nvidia-cuda-dev`. Then install 12.8 from NVIDIA
+(these lines are for 24.04, and need about 15GB free):
+
+```sh
+cd ~ && curl -fLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+sudo apt install ./cuda-keyring_1.1-1_all.deb
+sudo apt update
+sudo apt install cuda-toolkit-12-8
+```
+
+Before saying yes, check that apt isn't removing or changing your NVIDIA driver
+packages. NVIDIA's repository carries drivers too, so check later upgrades as well.
+Keep the toolkit installed: `llama-server` uses its libraries when it runs.
+
+```sh
 git clone https://github.com/PrismML-Eng/llama.cpp ~/llama.cpp && cd ~/llama.cpp
 git checkout 30256a29ac568755d53fc5ee2eea3facd0a780a9   # the version tested here
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DBUILD_SHARED_LIBS=OFF
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DBUILD_SHARED_LIBS=OFF \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+  -DCUDAToolkit_ROOT=/usr/local/cuda-12.8
 cmake --build build -j 4 --target llama-server
 ```
 
 This is PrismML's fork of llama.cpp, which their 1-bit Bonsai model needs. It runs
 Qwen too, so one build covers both.
 
-If CMake says your compiler is too new for CUDA, install the older `g++` it asks
-for and add `-DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12` (with your version).
+Check that `~/llama.cpp/build/bin/llama-server` exists before going on.
 
 ### 3. Build Nagbot
 
@@ -186,18 +214,32 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now nagbot-model nagbot
 ```
 
+If `sudo ss -ltnp | grep 8080` shows another program on port 8080 (Docker containers
+often use it), move the model server to a free port, such as 8091:
+
+```sh
+sudo sed -i 's/--port 8080/--port 8091/' /etc/systemd/system/nagbot-model.service
+sudo sed -i 's|^MODEL_URL=.*|MODEL_URL=http://127.0.0.1:8091/v1|' /etc/nagbot.env
+sudo systemctl daemon-reload && sudo systemctl restart nagbot-model nagbot
+```
+
 Don't run the same bot token on your laptop at the same time.
 
 ### 6. Check it
 
 ```sh
 systemctl status nagbot nagbot-model
+curl -s http://127.0.0.1:8080/health; echo           # {"status":"ok"} once the model has loaded
 journalctl -u nagbot -f                              # logs never contain message text
 
 nvidia-smi                                           # llama-server should be using several GB
 sudo journalctl -u nagbot-model | grep -i offloaded  # should say all layers are on the GPU
 ss -ltn | grep 8080                                  # must show 127.0.0.1:8080, not 0.0.0.0
 ```
+
+Use your own port here if you changed it. If the bot says its brain is offline,
+`nagbot-model` is the one to look at: `sudo journalctl -u nagbot-model -n 30`.
+`status=203/EXEC` means `llama-server` isn't in `/opt/nagbot/bin`.
 
 ### Using Ollama instead
 
