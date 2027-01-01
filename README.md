@@ -29,8 +29,12 @@ are written by code from the saved row, never by the model.
 | `words.rs` | Finds times, excuses and "stop" in your message |
 | `tools.rs` | Checks and carries out the model's tool calls |
 | `bot.rs` | The conversation and the reminder loop |
+| `mood.rs` | How annoyed it is |
 | `llm.rs` | Client for any OpenAI-compatible server |
 | `messenger.rs`, `telegram.rs` | The chat app, behind a trait so it can be swapped |
+| `clock.rs`, `config.rs`, `main.rs` | The time, the settings, and starting up |
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design in more detail.
 
 ### What happens when...
 
@@ -89,6 +93,9 @@ cargo test
 
 The pre-commit hook runs the formatter, clippy, tests and gitleaks. It also blocks
 tokens, chat IDs, IP addresses, home paths, and your username or hostname.
+
+See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for tests, common changes and trying
+out models. Coding agents should start with [AGENTS.md](AGENTS.md).
 
 ## Deploy on Ubuntu Server
 
